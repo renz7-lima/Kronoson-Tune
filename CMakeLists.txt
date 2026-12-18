@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(KronosonTune VERSION 0.2.0 LANGUAGES C CXX)
+project(KronosonTune VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,30 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(JUCE)
+
+# Descarga Signalsmith Linear (dependencia FFT/STFT de Signalsmith Stretch, licencia MIT)
+FetchContent_Declare(
+    signalsmith_linear
+    GIT_REPOSITORY https://github.com/Signalsmith-Audio/linear.git
+    GIT_TAG main
+    GIT_SHALLOW TRUE
+    GIT_SUBMODULES ""
+    SOURCE_DIR "${CMAKE_BINARY_DIR}/third_party/signalsmith-linear"
+    SOURCE_SUBDIR "_no_cmake_subdir"
+)
+FetchContent_MakeAvailable(signalsmith_linear)
+
+# Descarga Signalsmith Stretch (motor espectral con bloqueo de fase y formantes, licencia MIT)
+FetchContent_Declare(
+    signalsmith_stretch
+    GIT_REPOSITORY https://github.com/Signalsmith-Audio/signalsmith-stretch.git
+    GIT_TAG main
+    GIT_SHALLOW TRUE
+    GIT_SUBMODULES ""
+    SOURCE_DIR "${CMAKE_BINARY_DIR}/third_party/signalsmith-stretch"
+    SOURCE_SUBDIR "_no_cmake_subdir"
+)
+FetchContent_MakeAvailable(signalsmith_stretch)
 
 juce_add_plugin(KronosonTune
     COMPANY_NAME "Kronoson"
@@ -36,8 +60,16 @@ target_sources(KronosonTune
         Source/PluginEditor.cpp
 )
 
+target_include_directories(KronosonTune
+    SYSTEM PRIVATE
+        "${CMAKE_BINARY_DIR}/third_party"
+        "${CMAKE_BINARY_DIR}/third_party/signalsmith-stretch"
+        "${CMAKE_BINARY_DIR}/third_party/signalsmith-linear"
+)
+
 if(MSVC)
     target_compile_options(KronosonTune PRIVATE /utf-8)
+    target_compile_definitions(KronosonTune PRIVATE _USE_MATH_DEFINES NOMINMAX)
 endif()
 
 target_compile_definitions(KronosonTune
