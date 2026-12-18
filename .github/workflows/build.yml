@@ -1,0 +1,35 @@
+name: Build Kronoson-Tune (Windows)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build VST3 and Standalone
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload Kronoson-Tune VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kronoson-Tune-Windows-VST3
+          path: build/KronosonTune_artefacts/Release/VST3
+
+      - name: Upload Kronoson-Tune Standalone
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kronoson-Tune-Windows-Standalone
+          path: build/KronosonTune_artefacts/Release/Standalone
