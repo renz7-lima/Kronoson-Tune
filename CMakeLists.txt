@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(KronosonTune VERSION 0.1.0 LANGUAGES C CXX)
+project(KronosonTune VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 
-# Descarga JUCE automáticamente al compilar (luego podemos fijar una versión exacta)
+# Descarga JUCE automáticamente al compilar
 FetchContent_Declare(
     JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
@@ -35,6 +35,10 @@ target_sources(KronosonTune
         Source/PluginProcessor.cpp
         Source/PluginEditor.cpp
 )
+
+if(MSVC)
+    target_compile_options(KronosonTune PRIVATE /utf-8)
+endif()
 
 target_compile_definitions(KronosonTune
     PUBLIC
