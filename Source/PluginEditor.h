@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <array>
 #include "PluginProcessor.h"
 #include "KronosonLookAndFeel.h"
 
@@ -13,46 +14,71 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent&) override;
 
 private:
+    struct GraphPoint
+    {
+        float rawMidi = -1.0f;
+        float outMidi = -1.0f;
+        bool sibilant = false;
+    };
+
+    static constexpr int kGraphPoints = 160;
+
     void timerCallback() override;
-    void setupKnob(juce::Slider& slider, juce::Label& label, const juce::String& text, const juce::String& suffix);
-    void setupBottomSlider(juce::Slider& slider, juce::Label& label, const juce::String& text, const juce::String& suffix);
+    void applyTheme();
+    void setAdvancedOpen(bool shouldOpen);
+    void refreshRetuneText();
 
     KronosonTuneAudioProcessor& audioProcessor;
     KronosonLookAndFeel lnf;
 
+    bool advancedOpen = false;
+
     // Header controls
     juce::ComboBox inputTypeBox, keyBox, scaleBox;
-    juce::ToggleButton studioBtn { "STUDIO MODE" };
-    juce::ToggleButton bypassBtn { "BYPASS" };
+    juce::TextButton themeBtn;
+    juce::ToggleButton studioBtn, bypassBtn;
 
-    // Left 2x2 ballistics knobs
-    juce::Slider retuneSlider, flexSlider, humanizeSlider, vibratoSlider;
-    juce::Label  retuneLabel,  flexLabel,  humanizeLabel,  vibratoLabel;
+    // Hero Retune Speed card
+    juce::Slider retuneSlider;
+    juce::Label  retuneValueLabel;
 
-    // Right 2x2 tone/sibilance knobs
-    juce::Slider trackingSlider, sibBalSlider, formantUpSlider, formantDownSlider;
-    juce::Label  trackingLabel,  sibBalLabel,  formantUpLabel,  formantDownLabel;
+    // Right Level card (symmetrical meters + dedicated gain rails)
+    LevelMeterFader inMeter, outMeter;
 
-    // Bottom horizontal strip
-    juce::Slider detuneSlider, mixSlider, outputSlider;
-    juce::Label  detuneLabel,  mixLabel,  outputLabel;
+    // Bottom drawer toggle + modern horizontal rows
+    juce::TextButton advancedBtn;
+    ModernSliderRow flexRow, humanizeRow, vibratoRow;
+    ModernSliderRow trackingRow, sibBalRow, formantUpRow, formantDownRow;
+    ModernSliderRow detuneRow, mixRow;
 
-    // UI telemetry cache
+    // Live UI telemetry cache
     float dispDetectedMidi = -1.0f;
     float dispTargetMidi   = -1.0f;
-    float dispShiftCents   = 0.0f;
+    float dispCentsError   = 0.0f;
     float dispSibilant     = 0.0f;
-    float dispInputRms     = 0.0f;
+    float dispHumanizeAct  = 0.0f;
+    float dispFlexAct      = 0.0f;
     float dispLatencyMs    = 25.0f;
+    float viewCenterMidi   = 56.0f;
 
-    // APVTS attachments (declared AFTER controls so they destruct FIRST)
+    std::array<GraphPoint, kGraphPoints> graphHistory {};
+    int graphWriteIdx = 0;
+
+    // LED click zones under Retune knob
+    juce::Rectangle<int> humanizeLedBounds { 28, 304, 88, 26 };
+    juce::Rectangle<int> flexLedBounds     { 122, 304, 88, 26 };
+
+    // APVTS attachments (declared LAST so they destruct FIRST)
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> inputTypeAtt, keyAtt, scaleAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>   studioAtt, bypassAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   retuneAtt, flexAtt, humanizeAtt, vibratoAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   retuneAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   inGainAtt, outGainAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   flexAtt, humanizeAtt, vibratoAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   trackingAtt, sibBalAtt, formantUpAtt, formantDownAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   detuneAtt, mixAtt, outputAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>   detuneAtt, mixAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(KronosonTuneAudioProcessorEditor)
 };
