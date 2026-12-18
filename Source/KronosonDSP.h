@@ -6,6 +6,14 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(_MSC_VER)
+ #pragma warning(push, 0)
+#endif
+#include <signalsmith-stretch.h>
+#if defined(_MSC_VER)
+ #pragma warning(pop)
+#endif
+
 namespace kronoson
 {
 static constexpr double kPi = 3.14159265358979323846;
@@ -24,11 +32,12 @@ struct Params
     float humanize = 0.35f;         // 0..1 relaxes attack scoop & sustained notes
     float vibratoPreserve = 0.75f;  // 0..1 keep natural vibrato
     float sibilantBalanceDb = 0.0f; // -12..+6 dB
-    float formantUp = 1.0f;         // 0..1 directional tilt comp (upward)
-    float formantDown = 0.5f;       // 0..1 directional tilt comp (downward)
+    float formantUp = 1.0f;         // 0..1 directional formant preservation (upward)
+    float formantDown = 0.5f;       // 0..1 directional formant preservation (downward)
     float mix = 1.0f;               // 0..1 dry/wet
     float outputGainDb = 0.0f;      // -24..+12 dB
-    bool studioMode = true;         // false = Live (~12 ms), true = Studio (~25 ms)
+    bool studioMode = true;         // false = Live (~23 ms), true = Studio (~46 ms)
+    bool hardTune = false;          // momentary 0 ms SNAP mode (center knob button)
     bool bypass = false;
 };
 
@@ -44,6 +53,8 @@ struct Telemetry
     float flexActivity = 0.0f;      // 0..1 live LED activity
     float inputPeak = 0.0f;         // linear peak (post input gain)
     float outputPeak = 0.0f;        // linear peak (post output gain)
+    float waveMin = 0.0f;           // waveform trough for Focus Mode display
+    float waveMax = 0.0f;           // waveform crest for Focus Mode display
     float inputRms = 0.0f;
     int latencySamples = 0;
 };
@@ -102,28 +113,18 @@ class SimpleBiquad
 public:
     void reset() noexcept { z1 = 0.0f; z2 = 0.0f; }
 
-    void setHighShelf(double sr, double freqHz, double gainDb) noexcept
+    void setLowPass(double sr, double freqHz, double q = 0.70710678) noexcept
     {
-        if (std::abs(gainDb) < 0.01)
-        {
-            c_b0 = 1.0f; c_b1 = 0.0f; c_b2 = 0.0f;
-            c_a1 = 0.0f; c_a2 = 0.0f;
-            return;
-        }
-
-        const double A = std::pow(10.0, gainDb / 40.0);
-        const double w0 = kTwoPi * std::clamp(freqHz, 80.0, sr * 0.45) / sr;
+        const double w0 = kTwoPi * std::clamp(freqHz, 60.0, sr * 0.45) / sr;
         const double cosw = std::cos(w0);
-        const double sinw = std::sin(w0);
-        const double alpha = (sinw * 0.5) * std::sqrt(2.0);
-        const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
+        const double alpha = std::sin(w0) / (2.0 * std::max(0.1, q));
 
-        const double b0 = A * ((A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha);
-        const double b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw);
-        const double b2 = A * ((A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha);
-        const double a0 = (A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha;
-        const double a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw);
-        const double a2 = (A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha;
+        const double b0 = (1.0 - cosw) * 0.5;
+        const double b1 = 1.0 - cosw;
+        const double b2 = (1.0 - cosw) * 0.5;
+        const double a0 = 1.0 + alpha;
+        const double a1 = -2.0 * cosw;
+        const double a2 = 1.0 - alpha;
 
         const double invA0 = 1.0 / a0;
         c_b0 = static_cast<float>(b0 * invA0);
@@ -156,9 +157,12 @@ public:
         inBufL.assign(static_cast<size_t>(kBufSize), 0.0f);
         inBufR.assign(static_cast<size_t>(kBufSize), 0.0f);
         detBuf.assign(static_cast<size_t>(kBufSize), 0.0f);
+        sibDelayBuf.assign(static_cast<size_t>(kBufSize), 0.0f);
 
+        // Anti-aliasing low-pass before YIN decimation (~22 kHz effective analysis rate)
         decim = std::max(1, static_cast<int>(std::round(sampleRate / 22050.0)));
         dsRate = sampleRate / static_cast<double>(decim);
+        aaFilter.setLowPass(sampleRate, std::min(2600.0, dsRate * 0.35), 0.70710678);
 
         yinTauMax = std::clamp(static_cast<int>(std::ceil(dsRate / 52.0)), 32, 1024);
         yinW = yinTauMax + 4;
@@ -169,8 +173,18 @@ public:
         hopSize = std::max(32, static_cast<int>(std::round(sampleRate * 0.004)));
         hopSec = static_cast<float>(hopSize) / static_cast<float>(sampleRate);
 
-        liveDelaySamples = std::max(256, static_cast<int>(std::round(sampleRate * 0.012)));
-        studioDelaySamples = std::max(512, static_cast<int>(std::round(sampleRate * 0.025)));
+        // Pre-allocate dual Signalsmith Stretch instances (power-of-2 FFT windows for speed)
+        const int srMult = std::max(1, static_cast<int>(std::lround(sampleRate / 44100.0)));
+        const int liveBlock = 1024 * srMult;
+        const int liveInterval = 256 * srMult;
+        const int studioBlock = 2048 * srMult;
+        const int studioInterval = 512 * srMult;
+
+        stretchLive.configure(2, liveBlock, liveInterval, false);
+        stretchStudio.configure(2, studioBlock, studioInterval, false);
+
+        liveLatencySamples = std::clamp(stretchLive.inputLatency() + stretchLive.outputLatency(), 0, kBufSize - 256);
+        studioLatencySamples = std::clamp(stretchStudio.inputLatency() + stretchStudio.outputLatency(), 0, kBufSize - 256);
 
         lpCoeff1800 = 1.0f - std::exp(static_cast<float>(-kTwoPi * 1800.0 / sampleRate));
         lpCoeff3200 = 1.0f - std::exp(static_cast<float>(-kTwoPi * 3200.0 / sampleRate));
@@ -178,7 +192,7 @@ public:
         detGainCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate * 0.025));
         paramCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate * 0.010));
         sibAttackCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate * 0.003));
-        sibReleaseCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate * 0.018));
+        sibReleaseCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate * 0.020));
 
         reset();
     }
@@ -188,15 +202,27 @@ public:
         std::fill(inBufL.begin(), inBufL.end(), 0.0f);
         std::fill(inBufR.begin(), inBufR.end(), 0.0f);
         std::fill(detBuf.begin(), detBuf.end(), 0.0f);
+        std::fill(sibDelayBuf.begin(), sibDelayBuf.end(), 0.0f);
+
+        chunkInL.fill(0.0f);
+        chunkInR.fill(0.0f);
+        chunkOutL.fill(0.0f);
+        chunkOutR.fill(0.0f);
+
+        stretchLive.reset();
+        stretchLive.setTransposeSemitones(0.0f);
+        stretchLive.setFormantSemitones(0.0f, false);
+
+        stretchStudio.reset();
+        stretchStudio.setTransposeSemitones(0.0f);
+        stretchStudio.setFormantSemitones(0.0f, false);
+
+        aaFilter.reset();
 
         writePos = 0;
         hopCounter = 0;
-
-        baseDelay = studioDelaySamples;
-        d1 = static_cast<double>(baseDelay);
-        d2 = static_cast<double>(baseDelay);
-        grainPhase = 0.0;
-        targetPeriodSamples = sampleRate / 200.0;
+        lastStudioMode = true;
+        currentLatency = studioLatencySamples;
 
         lpState1800 = 0.0f;
         lpState3200 = 0.0f;
@@ -213,6 +239,9 @@ public:
         wasVoiced = false;
         prevRawMidi = 60.0;
         lastCenterMidi = 60.0;
+        lastF0Hz = 0.0;
+        octaveHoldCount = 0;
+        leapConfirmCount = 0;
         noteHoldSec = 0.0f;
 
         targetShiftSt = 0.0f;
@@ -226,160 +255,156 @@ public:
         smoothedMix = 1.0f;
         smoothedOutGain = 1.0f;
         smoothedSibGain = 1.0f;
-        lastTiltDb = 999.0;
-
-        tiltL.reset();
-        tiltR.reset();
-        tiltL.setHighShelf(sampleRate, 1200.0, 0.0);
-        tiltR.setHighShelf(sampleRate, 1200.0, 0.0);
 
         telemetry = {};
-        telemetry.latencySamples = baseDelay;
+        telemetry.latencySamples = currentLatency;
     }
 
     int getLatencySamples(bool studioMode) const noexcept
     {
-        return studioMode ? studioDelaySamples : liveDelaySamples;
+        return studioMode ? studioLatencySamples : liveLatencySamples;
     }
 
     Telemetry process(float* left, float* right, int numSamples, const Params& p) noexcept
     {
-        const int desiredDelay = p.studioMode ? studioDelaySamples : liveDelaySamples;
-        if (desiredDelay != baseDelay)
+        if (p.studioMode != lastStudioMode)
         {
-            baseDelay = desiredDelay;
-            d1 = static_cast<double>(baseDelay);
-            d2 = static_cast<double>(baseDelay);
-            grainPhase = 0.0;
+            lastStudioMode = p.studioMode;
+            currentLatency = getLatencySamples(lastStudioMode);
+            auto& nextStretch = lastStudioMode ? stretchStudio : stretchLive;
+            nextStretch.reset();
+            nextStretch.setTransposeSemitones(smoothedShiftSt);
+            const float comp = (smoothedShiftSt >= 0.0f) ? p.formantUp : p.formantDown;
+            nextStretch.setFormantSemitones(std::clamp(-smoothedShiftSt * comp, -12.0f, 12.0f), false);
+            std::fill(sibDelayBuf.begin(), sibDelayBuf.end(), 0.0f);
         }
-        telemetry.latencySamples = baseDelay;
+
+        auto& activeStretch = lastStudioMode ? stretchStudio : stretchLive;
+        telemetry.latencySamples = currentLatency;
 
         const float targetInGain = std::pow(10.0f, std::clamp(p.inputGainDb, -24.0f, 12.0f) / 20.0f);
         const float targetMix = std::clamp(p.mix, 0.0f, 1.0f);
         const float targetOutGain = std::pow(10.0f, std::clamp(p.outputGainDb, -24.0f, 12.0f) / 20.0f);
         const float targetSibGain = std::pow(10.0f, std::clamp(p.sibilantBalanceDb, -12.0f, 6.0f) / 20.0f);
 
-        const double minD = 64.0;
-        const double windowSpan = std::max(128.0, static_cast<double>(baseDelay - 64) * 0.9);
-        const double maxD = static_cast<double>(baseDelay) + windowSpan;
-
         float blockInPeak = 0.0f;
         float blockOutPeak = 0.0f;
+        float blockWaveMin = 0.0f;
+        float blockWaveMax = 0.0f;
 
-        for (int i = 0; i < numSamples; ++i)
+        int offset = 0;
+        while (offset < numSamples)
         {
-            smoothedInGain += paramCoeff * (targetInGain - smoothedInGain);
+            const int n = std::min(kMaxChunk, numSamples - offset);
+            const int chunkStartPos = writePos;
 
-            const float rawL = left[i] * smoothedInGain;
-            const float rawR = (right != nullptr) ? (right[i] * smoothedInGain) : rawL;
-            const float mono = (right != nullptr) ? 0.5f * (rawL + rawR) : rawL;
-
-            blockInPeak = std::max(blockInPeak, std::abs(rawL));
-            if (right != nullptr)
-                blockInPeak = std::max(blockInPeak, std::abs(rawR));
-
-            const size_t wIdx = static_cast<size_t>(writePos);
-            inBufL[wIdx] = rawL;
-            inBufR[wIdx] = rawR;
-
-            // Sibilant / breath high-vs-low energy tracking
-            lpState1800 += lpCoeff1800 * (mono - lpState1800);
-            lpState3200 += lpCoeff3200 * (mono - lpState3200);
-            const float hp3200 = mono - lpState3200;
-            const float rawSq = mono * mono;
-            lfEnergyAcc += lpState1800 * lpState1800;
-            hfEnergyAcc += hp3200 * hp3200;
-            rawRmsAcc += rawSq;
-
-            // Module 5: Detector Assist Only (never compresses audible output)
-            detRmsSq += detRmsCoeff * (rawSq - detRmsSq);
-            const float detRms = std::sqrt(std::max(detRmsSq, 1.0e-12f));
-            float wantedDetGain = 1.0f;
-            if (detRms > 0.00178f && smoothedSibilant < 0.5f)
-                wantedDetGain = std::clamp(0.126f / detRms, 0.25f, 8.0f);
-            detAssistGain += detGainCoeff * (wantedDetGain - detAssistGain);
-            detBuf[wIdx] = mono * detAssistGain;
-
-            ++hopCounter;
-            if (hopCounter >= hopSize)
+            // 1) Input analysis, Detector Assist & ring-buffer capture
+            for (int k = 0; k < n; ++k)
             {
-                hopCounter = 0;
-                analyzeFrame(p);
+                const int idx = offset + k;
+                smoothedInGain += paramCoeff * (targetInGain - smoothedInGain);
+
+                const float rawL = left[idx] * smoothedInGain;
+                const float rawR = (right != nullptr) ? (right[idx] * smoothedInGain) : rawL;
+                const float mono = (right != nullptr) ? 0.5f * (rawL + rawR) : rawL;
+
+                blockInPeak = std::max(blockInPeak, std::abs(rawL));
+                if (right != nullptr)
+                    blockInPeak = std::max(blockInPeak, std::abs(rawR));
+
+                if (mono < blockWaveMin) blockWaveMin = mono;
+                if (mono > blockWaveMax) blockWaveMax = mono;
+
+                const size_t wIdx = static_cast<size_t>(writePos);
+                inBufL[wIdx] = rawL;
+                inBufR[wIdx] = rawR;
+                chunkInL[static_cast<size_t>(k)] = rawL;
+                chunkInR[static_cast<size_t>(k)] = rawR;
+
+                // Sibilant / breath high-vs-low energy tracking
+                lpState1800 += lpCoeff1800 * (mono - lpState1800);
+                lpState3200 += lpCoeff3200 * (mono - lpState3200);
+                const float hp3200 = mono - lpState3200;
+                const float rawSq = mono * mono;
+                lfEnergyAcc += lpState1800 * lpState1800;
+                hfEnergyAcc += hp3200 * hp3200;
+                rawRmsAcc += rawSq;
+
+                // Module 5: Detector Assist Only + Anti-Aliasing LPF (never colors audible audio)
+                detRmsSq += detRmsCoeff * (rawSq - detRmsSq);
+                const float detRms = std::sqrt(std::max(detRmsSq, 1.0e-12f));
+                float wantedDetGain = 1.0f;
+                if (detRms > 0.00178f && smoothedSibilant < 0.5f)
+                    wantedDetGain = std::clamp(0.126f / detRms, 0.25f, 8.0f);
+                detAssistGain += detGainCoeff * (wantedDetGain - detAssistGain);
+                detBuf[wIdx] = aaFilter.process(mono * detAssistGain);
+
+                ++hopCounter;
+                if (hopCounter >= hopSize)
+                {
+                    hopCounter = 0;
+                    analyzeFrame(p);
+                }
+
+                if (p.hardTune || effRetuneMs <= 0.1f)
+                    smoothedShiftSt = targetShiftSt;
+                else
+                    smoothedShiftSt += shiftSmoothCoeff * (targetShiftSt - smoothedShiftSt);
+
+                const float sibCoeff = (targetSibilant > smoothedSibilant) ? sibAttackCoeff : sibReleaseCoeff;
+                smoothedSibilant += sibCoeff * (targetSibilant - smoothedSibilant);
+
+                // Delay sibilant crossfade envelope to stay sample-aligned with Signalsmith output
+                sibDelayBuf[wIdx] = smoothedSibilant;
+
+                writePos = (writePos + 1) & kBufMask;
             }
 
-            if (effRetuneMs <= 0.1f)
-                smoothedShiftSt = targetShiftSt;
-            else
-                smoothedShiftSt += shiftSmoothCoeff * (targetShiftSt - smoothedShiftSt);
+            // 2) Spectral pitch shifting & directional formant preservation (Signalsmith Stretch)
+            const float compFactor = (smoothedShiftSt >= 0.0f) ? p.formantUp : p.formantDown;
+            const float formantSt = std::clamp(-smoothedShiftSt * compFactor, -12.0f, 12.0f);
 
-            const float sibCoeff = (targetSibilant > smoothedSibilant) ? sibAttackCoeff : sibReleaseCoeff;
-            smoothedSibilant += sibCoeff * (targetSibilant - smoothedSibilant);
+            activeStretch.setTransposeSemitones(smoothedShiftSt);
+            activeStretch.setFormantSemitones(formantSt, false);
 
-            smoothedMix += paramCoeff * (targetMix - smoothedMix);
-            smoothedOutGain += paramCoeff * (targetOutGain - smoothedOutGain);
-            smoothedSibGain += paramCoeff * (targetSibGain - smoothedSibGain);
+            float* inPtrs[2]  = { chunkInL.data(),  chunkInR.data()  };
+            float* outPtrs[2] = { chunkOutL.data(), chunkOutR.data() };
+            activeStretch.process(inPtrs, n, outPtrs, n);
 
-            // Pitch-synchronous dual-grain variable delay shifter (TD-PSOLA style)
-            const double ratio = std::pow(2.0, static_cast<double>(smoothedShiftSt) / 12.0);
-            const double delta = 1.0 - ratio;
-            const double phaseRate = std::abs(delta) / windowSpan;
-
-            d1 += delta;
-            d2 += delta;
-
-            const double prevPhase = grainPhase;
-            grainPhase += phaseRate;
-            const double safePeriod = std::clamp(targetPeriodSamples, 16.0, std::max(16.0, 0.5 * (maxD - minD)));
-
-            if (grainPhase >= 1.0)
+            // 3) Phase-aligned sibilant recombination, Mix & Output Gain
+            for (int k = 0; k < n; ++k)
             {
-                grainPhase -= 1.0;
-                const double idealD1 = (delta >= 0.0) ? (static_cast<double>(baseDelay) - 0.45 * windowSpan)
-                                                      : (static_cast<double>(baseDelay) + 0.45 * windowSpan);
-                d1 = snapInPhase(d2, idealD1, safePeriod, minD, maxD);
-            }
-            else if (prevPhase < 0.5 && grainPhase >= 0.5)
-            {
-                const double idealD2 = (delta >= 0.0) ? (static_cast<double>(baseDelay) - 0.45 * windowSpan)
-                                                      : (static_cast<double>(baseDelay) + 0.45 * windowSpan);
-                d2 = snapInPhase(d1, idealD2, safePeriod, minD, maxD);
-            }
+                const int idx = offset + k;
+                const int pos = (chunkStartPos + k) & kBufMask;
+                const size_t alignedIdx = static_cast<size_t>((pos - currentLatency) & kBufMask);
 
-            d1 = std::clamp(d1, minD, maxD);
-            d2 = std::clamp(d2, minD, maxD);
+                smoothedMix += paramCoeff * (targetMix - smoothedMix);
+                smoothedOutGain += paramCoeff * (targetOutGain - smoothedOutGain);
+                smoothedSibGain += paramCoeff * (targetSibGain - smoothedSibGain);
 
-            double phase2 = grainPhase + 0.5;
-            if (phase2 >= 1.0)
-                phase2 -= 1.0;
+                const float sibMix = sibDelayBuf[alignedIdx];
+                const float dryL = inBufL[alignedIdx];
+                const float wetL = (1.0f - sibMix) * chunkOutL[static_cast<size_t>(k)]
+                                 + sibMix * (dryL * smoothedSibGain);
 
-            const float w1 = 0.5f * (1.0f - std::cos(static_cast<float>(kTwoPi * grainPhase)));
-            const float w2 = 0.5f * (1.0f - std::cos(static_cast<float>(kTwoPi * phase2)));
+                const float outL = p.bypass ? dryL
+                                            : ((1.0f - smoothedMix) * dryL + smoothedMix * wetL) * smoothedOutGain;
+                left[idx] = outL;
+                blockOutPeak = std::max(blockOutPeak, std::abs(outL));
 
-            const float shiftedL = tiltL.process(w1 * readCubic(inBufL, d1) + w2 * readCubic(inBufL, d2));
-            const size_t dryIdx = static_cast<size_t>((writePos - baseDelay) & kBufMask);
-            const float dryL = inBufL[dryIdx];
-
-            const float wetL = (1.0f - smoothedSibilant) * shiftedL
-                             + smoothedSibilant * (dryL * smoothedSibGain);
-
-            const float outL = p.bypass ? dryL
-                                        : ((1.0f - smoothedMix) * dryL + smoothedMix * wetL) * smoothedOutGain;
-            left[i] = outL;
-            blockOutPeak = std::max(blockOutPeak, std::abs(outL));
-
-            if (right != nullptr)
-            {
-                const float shiftedR = tiltR.process(w1 * readCubic(inBufR, d1) + w2 * readCubic(inBufR, d2));
-                const float dryR = inBufR[dryIdx];
-                const float wetR = (1.0f - smoothedSibilant) * shiftedR
-                                 + smoothedSibilant * (dryR * smoothedSibGain);
-                const float outR = p.bypass ? dryR
-                                            : ((1.0f - smoothedMix) * dryR + smoothedMix * wetR) * smoothedOutGain;
-                right[i] = outR;
-                blockOutPeak = std::max(blockOutPeak, std::abs(outR));
+                if (right != nullptr)
+                {
+                    const float dryR = inBufR[alignedIdx];
+                    const float wetR = (1.0f - sibMix) * chunkOutR[static_cast<size_t>(k)]
+                                     + sibMix * (dryR * smoothedSibGain);
+                    const float outR = p.bypass ? dryR
+                                                : ((1.0f - smoothedMix) * dryR + smoothedMix * wetR) * smoothedOutGain;
+                    right[idx] = outR;
+                    blockOutPeak = std::max(blockOutPeak, std::abs(outR));
+                }
             }
 
-            writePos = (writePos + 1) & kBufMask;
+            offset += n;
         }
 
         telemetry.shiftCents = smoothedShiftSt * 100.0f;
@@ -387,45 +412,37 @@ public:
         telemetry.outputMidi = (telemetry.detectedMidi >= 0.0f) ? (telemetry.detectedMidi + smoothedShiftSt) : -1.0f;
         telemetry.inputPeak = blockInPeak;
         telemetry.outputPeak = blockOutPeak;
+        telemetry.waveMin = blockWaveMin;
+        telemetry.waveMax = blockWaveMax;
         return telemetry;
     }
 
 private:
-    static constexpr int kBufSize = 32768;
+    static constexpr int kBufSize = 65536;
     static constexpr int kBufMask = kBufSize - 1;
-    static constexpr int kMaxHistory = 8;
-
-    inline float readCubic(const std::vector<float>& buf, double delay) const noexcept
-    {
-        const double rp = static_cast<double>(writePos) - delay;
-        const int i1 = static_cast<int>(std::floor(rp));
-        const float frac = static_cast<float>(rp - static_cast<double>(i1));
-
-        const float y0 = buf[static_cast<size_t>((i1 - 1) & kBufMask)];
-        const float y1 = buf[static_cast<size_t>( i1      & kBufMask)];
-        const float y2 = buf[static_cast<size_t>((i1 + 1) & kBufMask)];
-        const float y3 = buf[static_cast<size_t>((i1 + 2) & kBufMask)];
-
-        const float c0 = y1;
-        const float c1 = 0.5f * (y2 - y0);
-        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-        return ((c3 * frac + c2) * frac + c1) * frac + c0;
-    }
-
-    static inline double snapInPhase(double refDelay, double idealDelay, double period, double minD, double maxD) noexcept
-    {
-        double snapped = refDelay + std::round((idealDelay - refDelay) / period) * period;
-        for (int k = 0; k < 12 && snapped < minD; ++k) snapped += period;
-        for (int k = 0; k < 12 && snapped > maxD; ++k) snapped -= period;
-        return std::clamp(snapped, minD, maxD);
-    }
+    static constexpr int kMaxChunk = 64;
+    static constexpr int kMaxHistory = 56; // ~224 ms at 4 ms hop (full vibrato cycle)
 
     inline float computeSmoothCoeff(float ms) const noexcept
     {
         if (ms <= 0.1f)
             return 1.0f;
         return 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate * (static_cast<double>(ms) * 0.001)));
+    }
+
+    double refineTauParabolic(int bestTau, int tauMax) const noexcept
+    {
+        double interpTau = static_cast<double>(bestTau);
+        if (bestTau > 1 && bestTau < tauMax)
+        {
+            const double s0 = static_cast<double>(yinCmndf[static_cast<size_t>(bestTau - 1)]);
+            const double s1 = static_cast<double>(yinCmndf[static_cast<size_t>(bestTau)]);
+            const double s2 = static_cast<double>(yinCmndf[static_cast<size_t>(bestTau + 1)]);
+            const double denom = 2.0 * (2.0 * s1 - s2 - s0);
+            if (std::abs(denom) > 1.0e-9)
+                interpTau += std::clamp((s2 - s0) / denom, -0.5, 0.5);
+        }
+        return interpTau;
     }
 
     void analyzeFrame(const Params& p) noexcept
@@ -440,6 +457,26 @@ private:
         hfEnergyAcc = 0.0f;
         lfEnergyAcc = 0.0f;
         telemetry.inputRms = rawRms;
+
+        const bool isSilent = (rawRms < 0.00178f); // -55 dBFS noise floor
+        if (isSilent)
+        {
+            targetSibilant = 0.0f;
+            wasVoiced = false;
+            lastF0Hz = 0.0;
+            octaveHoldCount = 0;
+            leapConfirmCount = 0;
+            noteHoldSec = 0.0f;
+            histCount = 0;
+            targetShiftSt = 0.0f;
+            telemetry.detectedMidi = -1.0f;
+            telemetry.targetMidi = -1.0f;
+            telemetry.outputMidi = -1.0f;
+            telemetry.centsError = 0.0f;
+            telemetry.humanizeActivity = 0.0f;
+            telemetry.flexActivity = 0.0f;
+            return;
+        }
 
         double minHz = 100.0, maxHz = 850.0;
         switch (p.inputType)
@@ -456,15 +493,14 @@ private:
         const int totalDecim = yinW + tauMax + 1;
         const int startBack = totalDecim * decim;
 
+        // Read pre-filtered (anti-aliased) mono detector stream
         for (int i = 0; i < totalDecim; ++i)
         {
-            float acc = 0.0f;
-            const int baseIdx = writePos - startBack + i * decim;
-            for (int d = 0; d < decim; ++d)
-                acc += detBuf[static_cast<size_t>((baseIdx + d) & kBufMask)];
-            yinSignal[static_cast<size_t>(i)] = acc / static_cast<float>(decim);
+            const int sampleIdx = (writePos - startBack + i * decim) & kBufMask;
+            yinSignal[static_cast<size_t>(i)] = detBuf[static_cast<size_t>(sampleIdx)];
         }
 
+        // YIN difference function
         yinDiff[0] = 0.0f;
         for (int tau = 1; tau <= tauMax; ++tau)
         {
@@ -478,6 +514,7 @@ private:
             yinDiff[t] = sum;
         }
 
+        // Cumulative Mean Normalized Difference Function (CMNDF)
         yinCmndf[0] = 1.0f;
         float runningSum = 0.0f;
         for (int tau = 1; tau <= tauMax; ++tau)
@@ -487,7 +524,7 @@ private:
             yinCmndf[t] = (runningSum > 1.0e-12f) ? (yinDiff[t] * static_cast<float>(tau) / runningSum) : 1.0f;
         }
 
-        const float threshold = 0.08f + 0.24f * std::clamp(p.tracking, 0.0f, 1.0f);
+        const float threshold = 0.08f + 0.22f * std::clamp(p.tracking, 0.0f, 1.0f);
         int bestTau = -1;
         for (int tau = tauMin; tau <= tauMax; ++tau)
         {
@@ -500,7 +537,8 @@ private:
             }
         }
 
-        if (bestTau < 0)
+        bool foundStrongDip = (bestTau >= 0);
+        if (!foundStrongDip)
         {
             bestTau = tauMin;
             float minVal = yinCmndf[static_cast<size_t>(tauMin)];
@@ -514,45 +552,66 @@ private:
             }
         }
 
-        const float clarity = std::clamp(1.0f - yinCmndf[static_cast<size_t>(bestTau)], 0.0f, 1.0f);
-        double interpTau = static_cast<double>(bestTau);
-        if (bestTau > 1 && bestTau < tauMax)
+        float clarity = std::clamp(1.0f - yinCmndf[static_cast<size_t>(bestTau)], 0.0f, 1.0f);
+
+        // Octave hysteresis: prevent sudden 12-semitone flips on harmonics / breathy notes
+        if (wasVoiced && lastF0Hz > 40.0)
         {
-            const double s0 = static_cast<double>(yinCmndf[static_cast<size_t>(bestTau - 1)]);
-            const double s1 = static_cast<double>(yinCmndf[static_cast<size_t>(bestTau)]);
-            const double s2 = static_cast<double>(yinCmndf[static_cast<size_t>(bestTau + 1)]);
-            const double denom = 2.0 * (2.0 * s1 - s2 - s0);
-            if (std::abs(denom) > 1.0e-9)
-                interpTau += std::clamp((s2 - s0) / denom, -0.5, 0.5);
+            const double rawCandF0 = dsRate / std::max(static_cast<double>(bestTau), 2.0);
+            const double octRatio = rawCandF0 / lastF0Hz;
+            const bool looksLikeOctaveFlip = (octRatio > 1.82 && octRatio < 2.20)
+                                          || (octRatio > 0.45 && octRatio < 0.55);
+            if (looksLikeOctaveFlip)
+            {
+                const int prevTau = std::clamp(static_cast<int>(std::lround(dsRate / lastF0Hz)), tauMin, tauMax);
+                int altTau = prevTau;
+                float altMin = yinCmndf[static_cast<size_t>(prevTau)];
+                const int lo = std::max(tauMin, prevTau - 6);
+                const int hi = std::min(tauMax, prevTau + 6);
+                for (int t = lo; t <= hi; ++t)
+                {
+                    if (yinCmndf[static_cast<size_t>(t)] < altMin)
+                    {
+                        altMin = yinCmndf[static_cast<size_t>(t)];
+                        altTau = t;
+                    }
+                }
+
+                const bool prevStillValid = (altMin < std::min(0.45f, yinCmndf[static_cast<size_t>(bestTau)] + 0.16f));
+                if (prevStillValid || (octaveHoldCount < 3 && clarity < 0.90f))
+                {
+                    bestTau = altTau;
+                    clarity = std::clamp(1.0f - altMin, 0.0f, 1.0f);
+                    foundStrongDip = (altMin < 0.45f);
+                    ++octaveHoldCount;
+                }
+                else
+                {
+                    octaveHoldCount = 0;
+                }
+            }
+            else
+            {
+                octaveHoldCount = 0;
+            }
         }
 
+        const double interpTau = refineTauParabolic(bestTau, tauMax);
         const double f0 = dsRate / std::max(interpTau, 2.0);
-        const bool isSilent = (rawRms < 0.00178f);
-        const bool isSibilant = !isSilent && ((hfRatio > 0.48f) || (clarity < (1.0f - threshold) && hfRatio > 0.24f));
-        const bool isVoiced = !isSilent && !isSibilant
-                            && (clarity >= std::max(0.45f, 1.0f - threshold * 1.15f))
+
+        const bool isSibilant = (hfRatio > 0.62f)
+                             || (hfRatio > 0.25f && clarity < (1.0f - threshold * 1.1f));
+        const bool isVoiced = !isSibilant
+                            && (foundStrongDip || clarity >= 0.58f)
+                            && (clarity >= std::max(0.50f, 1.0f - threshold * 1.25f))
                             && (f0 >= minHz * 0.9) && (f0 <= maxHz * 1.1);
 
         if (isSibilant)
         {
+            // Keep targetShiftSt frozen across sibilants so vowels exit cleanly without pitch blips
             targetSibilant = 1.0f;
             wasVoiced = false;
-            telemetry.detectedMidi = -1.0f;
-            telemetry.targetMidi = -1.0f;
-            telemetry.outputMidi = -1.0f;
-            telemetry.centsError = 0.0f;
-            telemetry.humanizeActivity = 0.0f;
-            telemetry.flexActivity = 0.0f;
-            return;
-        }
-
-        if (isSilent)
-        {
-            targetSibilant = 0.0f;
-            wasVoiced = false;
-            noteHoldSec = 0.0f;
-            histCount = 0;
-            targetShiftSt = 0.0f;
+            leapConfirmCount = 0;
             telemetry.detectedMidi = -1.0f;
             telemetry.targetMidi = -1.0f;
             telemetry.outputMidi = -1.0f;
@@ -564,31 +623,49 @@ private:
 
         if (!isVoiced)
         {
-            targetSibilant = 0.65f;
+            // Unvoiced/breath frame: crossfade smoothly toward unshifted dry
+            targetSibilant = 0.70f;
+            telemetry.detectedMidi = -1.0f;
+            telemetry.targetMidi = -1.0f;
+            telemetry.outputMidi = -1.0f;
+            telemetry.centsError = 0.0f;
             telemetry.humanizeActivity = 0.0f;
             telemetry.flexActivity = 0.0f;
             return;
         }
 
         targetSibilant = 0.0f;
-        targetPeriodSamples = std::clamp(sampleRate / f0, 16.0, sampleRate / 50.0);
+        lastF0Hz = f0;
 
         const double refHz = 440.0 * std::pow(2.0, static_cast<double>(p.detuneCents) / 1200.0);
         const double rawMidi = 69.0 + 12.0 * std::log2(f0 / refHz);
 
-        if (!wasVoiced || std::abs(rawMidi - lastCenterMidi) > 0.75)
+        // Reset ~200 ms Pitch Center window only on genuine note onset / melodic leap
+        if (!wasVoiced)
         {
             histCount = 0;
             noteHoldSec = 0.0f;
+            leapConfirmCount = 0;
+        }
+        else if (std::abs(rawMidi - lastCenterMidi) > 0.75)
+        {
+            ++leapConfirmCount;
+            if (leapConfirmCount >= 2 || std::abs(rawMidi - lastCenterMidi) > 1.8)
+            {
+                histCount = 0;
+                noteHoldSec = 0.0f;
+                leapConfirmCount = 0;
+            }
         }
         else
         {
+            leapConfirmCount = 0;
             noteHoldSec += hopSec;
         }
 
         const double deriv = wasVoiced ? std::abs(rawMidi - prevRawMidi) / static_cast<double>(hopSec) : 0.0;
-        const double stabW = 1.0 / (1.0 + 0.08 * deriv);
-        const double rmsW = std::clamp(static_cast<double>(rawRms) / 0.15, 0.05, 1.0);
+        const double stabW = 1.0 / (1.0 + 0.06 * deriv);
+        const double rmsW = std::clamp(static_cast<double>(rawRms) / 0.15, 0.08, 1.0);
         const double frameW = std::max(0.01, static_cast<double>(clarity) * rmsW * stabW);
 
         histMidi[static_cast<size_t>(histIdx)] = rawMidi;
@@ -597,7 +674,8 @@ private:
         if (histCount < kMaxHistory)
             ++histCount;
 
-        const int maxWin = p.studioMode ? 8 : 4;
+        // Long vibrato-aware Pitch Center window (~208 ms Studio / ~144 ms Live, zero extra latency)
+        const int maxWin = p.studioMode ? 52 : 36;
         const int useCount = std::min(histCount, maxWin);
         double wSum = 0.0;
         double mSum = 0.0;
@@ -612,34 +690,44 @@ private:
         const double pitchCenterMidi = (wSum > 1.0e-9) ? (mSum / wSum) : rawMidi;
         const double targetMidi = quantizer.quantize(pitchCenterMidi, p.key, p.scale);
 
-        const double absErrCents = std::abs(pitchCenterMidi - targetMidi) * 100.0;
-        const double s = std::clamp(absErrCents / 50.0, 0.0, 1.0);
-        const double smoothCurve = s * s * (3.0 - 2.0 * s);
-        const double flexFactor = (1.0 - static_cast<double>(p.flexTune))
-                                + static_cast<double>(p.flexTune) * smoothCurve;
-
-        const double driftCorrection = (targetMidi - pitchCenterMidi) * flexFactor;
-        const double fastVibrato = rawMidi - pitchCenterMidi;
-        const double vibCorrection = -fastVibrato * (1.0 - static_cast<double>(p.vibratoPreserve));
-        const double desiredShift = driftCorrection + vibCorrection;
-
-        const float attackRelax = (noteHoldSec < 0.045f)
-            ? (1.0f + 2.5f * p.humanize * (1.0f - noteHoldSec / 0.045f)) : 1.0f;
-        const float sustainRelax = (noteHoldSec > 0.12f)
-            ? (1.0f + 2.0f * p.humanize * std::min(1.0f, (noteHoldSec - 0.12f) / 0.25f)) : 1.0f;
-
-        effRetuneMs = p.retuneMs * attackRelax * sustainRelax;
-        shiftSmoothCoeff = computeSmoothCoeff(effRetuneMs);
-        targetShiftSt = static_cast<float>(std::clamp(desiredShift, -12.0, 12.0));
-
-        const double factor = (smoothedShiftSt >= 0.0f) ? static_cast<double>(p.formantUp)
-                                                        : static_cast<double>(p.formantDown);
-        const double tiltDb = std::clamp(-0.35 * static_cast<double>(smoothedShiftSt) * factor, -6.0, 6.0);
-        if (std::abs(tiltDb - lastTiltDb) > 0.05)
+        if (p.hardTune)
         {
-            tiltL.setHighShelf(sampleRate, 1200.0, tiltDb);
-            tiltR.setHighShelf(sampleRate, 1200.0, tiltDb);
-            lastTiltDb = tiltDb;
+            // Instant 0 ms SNAP mode (preserves user's stored Retune/Humanize/Flex settings)
+            effRetuneMs = 0.0f;
+            shiftSmoothCoeff = 1.0f;
+            targetShiftSt = static_cast<float>(std::clamp(targetMidi - rawMidi, -12.0, 12.0));
+            telemetry.humanizeActivity = 0.0f;
+            telemetry.flexActivity = 0.0f;
+        }
+        else
+        {
+            // Nonlinear Flex-Tune curve
+            const double absErrCents = std::abs(pitchCenterMidi - targetMidi) * 100.0;
+            const double s = std::clamp(absErrCents / 50.0, 0.0, 1.0);
+            const double smoothCurve = s * s * (3.0 - 2.0 * s);
+            const double flexFactor = (1.0 - static_cast<double>(p.flexTune))
+                                    + static_cast<double>(p.flexTune) * smoothCurve;
+
+            // True separation of slow Pitch Drift vs. fast Vibrato (~4.5–7 Hz)
+            const double driftCorrection = (targetMidi - pitchCenterMidi) * flexFactor;
+            const double fastVibrato = rawMidi - pitchCenterMidi;
+            const double vibCorrection = -fastVibrato * (1.0 - static_cast<double>(p.vibratoPreserve));
+            const double desiredShift = driftCorrection + vibCorrection;
+
+            // Humanize: relaxes scoop attacks (<45 ms) and long sustained notes (>120 ms)
+            const float attackRelax = (noteHoldSec < 0.045f)
+                ? (1.0f + 2.5f * p.humanize * (1.0f - noteHoldSec / 0.045f)) : 1.0f;
+            const float sustainRelax = (noteHoldSec > 0.12f)
+                ? (1.0f + 2.0f * p.humanize * std::min(1.0f, (noteHoldSec - 0.12f) / 0.25f)) : 1.0f;
+
+            effRetuneMs = p.retuneMs * attackRelax * sustainRelax;
+            shiftSmoothCoeff = computeSmoothCoeff(effRetuneMs);
+            targetShiftSt = static_cast<float>(std::clamp(desiredShift, -12.0, 12.0));
+
+            telemetry.humanizeActivity = (p.humanize > 0.01f)
+                ? std::clamp((attackRelax * sustainRelax - 1.0f) * 0.65f, 0.0f, 1.0f) : 0.0f;
+            telemetry.flexActivity = (p.flexTune > 0.01f && absErrCents > 0.5)
+                ? std::clamp(static_cast<float>(static_cast<double>(p.flexTune) * (1.0 - smoothCurve)), 0.0f, 1.0f) : 0.0f;
         }
 
         wasVoiced = true;
@@ -649,14 +737,12 @@ private:
         telemetry.detectedMidi = static_cast<float>(rawMidi);
         telemetry.targetMidi = static_cast<float>(targetMidi);
         telemetry.centsError = static_cast<float>((rawMidi - targetMidi) * 100.0);
-        telemetry.humanizeActivity = (p.humanize > 0.01f)
-            ? std::clamp((attackRelax * sustainRelax - 1.0f) * 0.65f, 0.0f, 1.0f) : 0.0f;
-        telemetry.flexActivity = (p.flexTune > 0.01f && absErrCents > 0.5)
-            ? std::clamp(static_cast<float>(static_cast<double>(p.flexTune) * (1.0 - smoothCurve)), 0.0f, 1.0f) : 0.0f;
     }
 
     ScaleQuantizer quantizer;
-    SimpleBiquad tiltL, tiltR;
+    SimpleBiquad aaFilter;
+    signalsmith::stretch::SignalsmithStretch<float> stretchLive;
+    signalsmith::stretch::SignalsmithStretch<float> stretchStudio;
     Telemetry telemetry;
 
     double sampleRate = 44100.0;
@@ -667,20 +753,21 @@ private:
     int hopSize = 176;
     float hopSec = 0.004f;
 
-    int liveDelaySamples = 529;
-    int studioDelaySamples = 1102;
-    int baseDelay = 1102;
+    int liveLatencySamples = 1024;
+    int studioLatencySamples = 2048;
+    int currentLatency = 2048;
+    bool lastStudioMode = true;
 
-    std::vector<float> inBufL, inBufR, detBuf;
+    std::vector<float> inBufL, inBufR, detBuf, sibDelayBuf;
     std::vector<float> yinSignal, yinDiff, yinCmndf;
+
+    std::array<float, kMaxChunk> chunkInL {};
+    std::array<float, kMaxChunk> chunkInR {};
+    std::array<float, kMaxChunk> chunkOutL {};
+    std::array<float, kMaxChunk> chunkOutR {};
 
     int writePos = 0;
     int hopCounter = 0;
-
-    double d1 = 1102.0;
-    double d2 = 1102.0;
-    double grainPhase = 0.0;
-    double targetPeriodSamples = 220.0;
 
     float lpCoeff1800 = 0.1f, lpCoeff3200 = 0.1f;
     float lpState1800 = 0.0f, lpState3200 = 0.0f;
@@ -698,6 +785,9 @@ private:
     bool wasVoiced = false;
     double prevRawMidi = 60.0;
     double lastCenterMidi = 60.0;
+    double lastF0Hz = 0.0;
+    int octaveHoldCount = 0;
+    int leapConfirmCount = 0;
     float noteHoldSec = 0.0f;
 
     float targetShiftSt = 0.0f;
@@ -711,6 +801,5 @@ private:
     float smoothedMix = 1.0f;
     float smoothedOutGain = 1.0f;
     float smoothedSibGain = 1.0f;
-    double lastTiltDb = 999.0;
 };
 } // namespace kronoson
