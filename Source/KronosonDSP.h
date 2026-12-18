@@ -13,30 +13,37 @@ static constexpr double kTwoPi = 2.0 * kPi;
 
 struct Params
 {
-    int inputType = 1;           // 0 Soprano, 1 Alto/Tenor, 2 Low Male, 3 Instrument
-    int key = 0;                 // 0..11 (C..B)
-    int scale = 0;               // 0..6
-    float detuneCents = 0.0f;    // -100..+100
-    float tracking = 0.5f;       // 0..1 (higher = more relaxed for breathy vocals)
-    float retuneMs = 18.0f;      // 0..200 ms
-    float flexTune = 0.25f;      // 0..1 nonlinear error weighting
-    float humanize = 0.35f;      // 0..1 relaxes attack scoop & sustained notes
-    float vibratoPreserve = 0.75f; // 0 = robotic flat, 1 = keep natural vibrato
-    float sibilantBalanceDb = 0.0f; // -12..+6 dB (integrated De-Esser / sibilant level)
-    float formantUp = 1.0f;      // 0..1 directional spectral tilt comp (upward shifts)
-    float formantDown = 0.5f;    // 0..1 directional spectral tilt comp (downward shifts)
-    float mix = 1.0f;            // 0..1 dry/wet
-    float outputGainDb = 0.0f;   // -24..+12 dB
-    bool studioMode = true;      // false = Live (~12 ms), true = Studio (~25 ms)
+    int inputType = 1;              // 0 Soprano, 1 Alto/Tenor, 2 Low Male, 3 Instrument
+    int key = 0;                    // 0..11 (C..B)
+    int scale = 0;                  // 0..6
+    float inputGainDb = 0.0f;       // -24..+12 dB
+    float detuneCents = 0.0f;       // -100..+100
+    float tracking = 0.5f;          // 0..1
+    float retuneMs = 18.0f;         // 0..200 ms
+    float flexTune = 0.25f;         // 0..1 nonlinear error weighting
+    float humanize = 0.35f;         // 0..1 relaxes attack scoop & sustained notes
+    float vibratoPreserve = 0.75f;  // 0..1 keep natural vibrato
+    float sibilantBalanceDb = 0.0f; // -12..+6 dB
+    float formantUp = 1.0f;         // 0..1 directional tilt comp (upward)
+    float formantDown = 0.5f;       // 0..1 directional tilt comp (downward)
+    float mix = 1.0f;               // 0..1 dry/wet
+    float outputGainDb = 0.0f;      // -24..+12 dB
+    bool studioMode = true;         // false = Live (~12 ms), true = Studio (~25 ms)
     bool bypass = false;
 };
 
 struct Telemetry
 {
-    float detectedMidi = -1.0f;  // -1 when unvoiced/silent
-    float targetMidi = -1.0f;
-    float shiftCents = 0.0f;
-    float sibilant = 0.0f;       // 0..1
+    float detectedMidi = -1.0f;     // -1 when unvoiced/silent
+    float targetMidi = -1.0f;       // quantized note target
+    float outputMidi = -1.0f;       // resulting tuned pitch
+    float centsError = 0.0f;        // raw - target in cents
+    float shiftCents = 0.0f;        // applied correction in cents
+    float sibilant = 0.0f;          // 0..1
+    float humanizeActivity = 0.0f;  // 0..1 live LED activity
+    float flexActivity = 0.0f;      // 0..1 live LED activity
+    float inputPeak = 0.0f;         // linear peak (post input gain)
+    float outputPeak = 0.0f;        // linear peak (post output gain)
     float inputRms = 0.0f;
     int latencySamples = 0;
 };
@@ -46,7 +53,6 @@ class ScaleQuantizer
 public:
     ScaleQuantizer()
     {
-        // All 12 pitch classes default to active (ready for future 3-state On/Bypass/Remove UI)
         for (auto& s : userNoteEnabled)
             s = true;
     }
@@ -84,8 +90,8 @@ private:
         { true,  false, true,  true,  false, true,  false, true,  true,  false, true,  false }, // Minor
         { true,  false, true,  true,  false, true,  false, true,  true,  false, false, true  }, // Harmonic Minor
         { true,  false, true,  true,  false, true,  false, true,  false, true,  true,  false }, // Dorian
-        { true,  false, false, true,  false, true,  false, true,  false, false, true,  false }, // Minor Pentatonic
-        { true,  false, true,  false, true,  false, false, true,  false, true,  false, false }  // Major Pentatonic
+        { true,  false, false, true,  false, true,  false, true,  false, false, true,  false }, // Min Pentatonic
+        { true,  false, true,  false, true,  false, false, true,  false, true,  false, false }  // Maj Pentatonic
     }};
 
     std::array<bool, 12> userNoteEnabled {};
@@ -109,7 +115,7 @@ public:
         const double w0 = kTwoPi * std::clamp(freqHz, 80.0, sr * 0.45) / sr;
         const double cosw = std::cos(w0);
         const double sinw = std::sin(w0);
-        const double alpha = (sinw * 0.5) * std::sqrt(2.0); // Q = 0.7071
+        const double alpha = (sinw * 0.5) * std::sqrt(2.0);
         const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
 
         const double b0 = A * ((A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha);
@@ -216,6 +222,7 @@ public:
 
         targetSibilant = 0.0f;
         smoothedSibilant = 0.0f;
+        smoothedInGain = 1.0f;
         smoothedMix = 1.0f;
         smoothedOutGain = 1.0f;
         smoothedSibGain = 1.0f;
@@ -247,6 +254,7 @@ public:
         }
         telemetry.latencySamples = baseDelay;
 
+        const float targetInGain = std::pow(10.0f, std::clamp(p.inputGainDb, -24.0f, 12.0f) / 20.0f);
         const float targetMix = std::clamp(p.mix, 0.0f, 1.0f);
         const float targetOutGain = std::pow(10.0f, std::clamp(p.outputGainDb, -24.0f, 12.0f) / 20.0f);
         const float targetSibGain = std::pow(10.0f, std::clamp(p.sibilantBalanceDb, -12.0f, 6.0f) / 20.0f);
@@ -255,11 +263,20 @@ public:
         const double windowSpan = std::max(128.0, static_cast<double>(baseDelay - 64) * 0.9);
         const double maxD = static_cast<double>(baseDelay) + windowSpan;
 
+        float blockInPeak = 0.0f;
+        float blockOutPeak = 0.0f;
+
         for (int i = 0; i < numSamples; ++i)
         {
-            const float rawL = left[i];
-            const float rawR = (right != nullptr) ? right[i] : rawL;
+            smoothedInGain += paramCoeff * (targetInGain - smoothedInGain);
+
+            const float rawL = left[i] * smoothedInGain;
+            const float rawR = (right != nullptr) ? (right[i] * smoothedInGain) : rawL;
             const float mono = (right != nullptr) ? 0.5f * (rawL + rawR) : rawL;
+
+            blockInPeak = std::max(blockInPeak, std::abs(rawL));
+            if (right != nullptr)
+                blockInPeak = std::max(blockInPeak, std::abs(rawR));
 
             const size_t wIdx = static_cast<size_t>(writePos);
             inBufL[wIdx] = rawL;
@@ -278,7 +295,7 @@ public:
             detRmsSq += detRmsCoeff * (rawSq - detRmsSq);
             const float detRms = std::sqrt(std::max(detRmsSq, 1.0e-12f));
             float wantedDetGain = 1.0f;
-            if (detRms > 0.00178f && smoothedSibilant < 0.5f) // -55 dBFS floor, frozen on sibilants
+            if (detRms > 0.00178f && smoothedSibilant < 0.5f)
                 wantedDetGain = std::clamp(0.126f / detRms, 0.25f, 8.0f);
             detAssistGain += detGainCoeff * (wantedDetGain - detAssistGain);
             detBuf[wIdx] = mono * detAssistGain;
@@ -290,7 +307,6 @@ public:
                 analyzeFrame(p);
             }
 
-            // Smooth parameters & pitch shift per sample (zero zipper noise)
             if (effRetuneMs <= 0.1f)
                 smoothedShiftSt = targetShiftSt;
             else
@@ -346,8 +362,10 @@ public:
             const float wetL = (1.0f - smoothedSibilant) * shiftedL
                              + smoothedSibilant * (dryL * smoothedSibGain);
 
-            left[i] = p.bypass ? dryL
-                               : ((1.0f - smoothedMix) * dryL + smoothedMix * wetL) * smoothedOutGain;
+            const float outL = p.bypass ? dryL
+                                        : ((1.0f - smoothedMix) * dryL + smoothedMix * wetL) * smoothedOutGain;
+            left[i] = outL;
+            blockOutPeak = std::max(blockOutPeak, std::abs(outL));
 
             if (right != nullptr)
             {
@@ -355,8 +373,10 @@ public:
                 const float dryR = inBufR[dryIdx];
                 const float wetR = (1.0f - smoothedSibilant) * shiftedR
                                  + smoothedSibilant * (dryR * smoothedSibGain);
-                right[i] = p.bypass ? dryR
-                                    : ((1.0f - smoothedMix) * dryR + smoothedMix * wetR) * smoothedOutGain;
+                const float outR = p.bypass ? dryR
+                                            : ((1.0f - smoothedMix) * dryR + smoothedMix * wetR) * smoothedOutGain;
+                right[i] = outR;
+                blockOutPeak = std::max(blockOutPeak, std::abs(outR));
             }
 
             writePos = (writePos + 1) & kBufMask;
@@ -364,6 +384,9 @@ public:
 
         telemetry.shiftCents = smoothedShiftSt * 100.0f;
         telemetry.sibilant = smoothedSibilant;
+        telemetry.outputMidi = (telemetry.detectedMidi >= 0.0f) ? (telemetry.detectedMidi + smoothedShiftSt) : -1.0f;
+        telemetry.inputPeak = blockInPeak;
+        telemetry.outputPeak = blockOutPeak;
         return telemetry;
     }
 
@@ -418,14 +441,13 @@ private:
         lfEnergyAcc = 0.0f;
         telemetry.inputRms = rawRms;
 
-        // Input type frequency bounds (prevents octave errors & optimizes search)
         double minHz = 100.0, maxHz = 850.0;
         switch (p.inputType)
         {
-            case 0: minHz = 160.0; maxHz = 1200.0; break; // Soprano
-            case 1: minHz = 100.0; maxHz = 850.0;  break; // Alto / Tenor
-            case 2: minHz = 65.0;  maxHz = 500.0;  break; // Low Male
-            case 3: minHz = 55.0;  maxHz = 1200.0; break; // Instrument
+            case 0: minHz = 160.0; maxHz = 1200.0; break;
+            case 1: minHz = 100.0; maxHz = 850.0;  break;
+            case 2: minHz = 65.0;  maxHz = 500.0;  break;
+            case 3: minHz = 55.0;  maxHz = 1200.0; break;
             default: break;
         }
 
@@ -443,7 +465,6 @@ private:
             yinSignal[static_cast<size_t>(i)] = acc / static_cast<float>(decim);
         }
 
-        // YIN difference function
         yinDiff[0] = 0.0f;
         for (int tau = 1; tau <= tauMax; ++tau)
         {
@@ -457,7 +478,6 @@ private:
             yinDiff[t] = sum;
         }
 
-        // Cumulative Mean Normalized Difference Function (CMNDF)
         yinCmndf[0] = 1.0f;
         float runningSum = 0.0f;
         for (int tau = 1; tau <= tauMax; ++tau)
@@ -507,7 +527,7 @@ private:
         }
 
         const double f0 = dsRate / std::max(interpTau, 2.0);
-        const bool isSilent = (rawRms < 0.00178f); // -55 dBFS
+        const bool isSilent = (rawRms < 0.00178f);
         const bool isSibilant = !isSilent && ((hfRatio > 0.48f) || (clarity < (1.0f - threshold) && hfRatio > 0.24f));
         const bool isVoiced = !isSilent && !isSibilant
                             && (clarity >= std::max(0.45f, 1.0f - threshold * 1.15f))
@@ -518,6 +538,11 @@ private:
             targetSibilant = 1.0f;
             wasVoiced = false;
             telemetry.detectedMidi = -1.0f;
+            telemetry.targetMidi = -1.0f;
+            telemetry.outputMidi = -1.0f;
+            telemetry.centsError = 0.0f;
+            telemetry.humanizeActivity = 0.0f;
+            telemetry.flexActivity = 0.0f;
             return;
         }
 
@@ -529,13 +554,19 @@ private:
             histCount = 0;
             targetShiftSt = 0.0f;
             telemetry.detectedMidi = -1.0f;
+            telemetry.targetMidi = -1.0f;
+            telemetry.outputMidi = -1.0f;
+            telemetry.centsError = 0.0f;
+            telemetry.humanizeActivity = 0.0f;
+            telemetry.flexActivity = 0.0f;
             return;
         }
 
         if (!isVoiced)
         {
-            // Breath/noisy transition: gently bias toward unshifted bypass
             targetSibilant = 0.65f;
+            telemetry.humanizeActivity = 0.0f;
+            telemetry.flexActivity = 0.0f;
             return;
         }
 
@@ -545,7 +576,6 @@ private:
         const double refHz = 440.0 * std::pow(2.0, static_cast<double>(p.detuneCents) / 1200.0);
         const double rawMidi = 69.0 + 12.0 * std::log2(f0 / refHz);
 
-        // Note-change / onset detection for Pitch Center reset & scoop freedom
         if (!wasVoiced || std::abs(rawMidi - lastCenterMidi) > 0.75)
         {
             histCount = 0;
@@ -567,7 +597,7 @@ private:
         if (histCount < kMaxHistory)
             ++histCount;
 
-        const int maxWin = p.studioMode ? 8 : 4; // Studio ~32 ms, Live ~16 ms
+        const int maxWin = p.studioMode ? 8 : 4;
         const int useCount = std::min(histCount, maxWin);
         double wSum = 0.0;
         double mSum = 0.0;
@@ -582,20 +612,17 @@ private:
         const double pitchCenterMidi = (wSum > 1.0e-9) ? (mSum / wSum) : rawMidi;
         const double targetMidi = quantizer.quantize(pitchCenterMidi, p.key, p.scale);
 
-        // Nonlinear Flex-Tune curve (lets tiny deviations breathe, tightens large errors)
         const double absErrCents = std::abs(pitchCenterMidi - targetMidi) * 100.0;
         const double s = std::clamp(absErrCents / 50.0, 0.0, 1.0);
         const double smoothCurve = s * s * (3.0 - 2.0 * s);
         const double flexFactor = (1.0 - static_cast<double>(p.flexTune))
                                 + static_cast<double>(p.flexTune) * smoothCurve;
 
-        // Separation of Pitch Drift (slow center error) vs. Vibrato (fast modulation)
         const double driftCorrection = (targetMidi - pitchCenterMidi) * flexFactor;
         const double fastVibrato = rawMidi - pitchCenterMidi;
         const double vibCorrection = -fastVibrato * (1.0 - static_cast<double>(p.vibratoPreserve));
         const double desiredShift = driftCorrection + vibCorrection;
 
-        // Humanize: relaxes retune speed on attack scoop (<45 ms) and sustained notes (>120 ms)
         const float attackRelax = (noteHoldSec < 0.045f)
             ? (1.0f + 2.5f * p.humanize * (1.0f - noteHoldSec / 0.045f)) : 1.0f;
         const float sustainRelax = (noteHoldSec > 0.12f)
@@ -605,7 +632,6 @@ private:
         shiftSmoothCoeff = computeSmoothCoeff(effRetuneMs);
         targetShiftSt = static_cast<float>(std::clamp(desiredShift, -12.0, 12.0));
 
-        // Directional spectral tilt compensation (Up / Down)
         const double factor = (smoothedShiftSt >= 0.0f) ? static_cast<double>(p.formantUp)
                                                         : static_cast<double>(p.formantDown);
         const double tiltDb = std::clamp(-0.35 * static_cast<double>(smoothedShiftSt) * factor, -6.0, 6.0);
@@ -622,6 +648,11 @@ private:
 
         telemetry.detectedMidi = static_cast<float>(rawMidi);
         telemetry.targetMidi = static_cast<float>(targetMidi);
+        telemetry.centsError = static_cast<float>((rawMidi - targetMidi) * 100.0);
+        telemetry.humanizeActivity = (p.humanize > 0.01f)
+            ? std::clamp((attackRelax * sustainRelax - 1.0f) * 0.65f, 0.0f, 1.0f) : 0.0f;
+        telemetry.flexActivity = (p.flexTune > 0.01f && absErrCents > 0.5)
+            ? std::clamp(static_cast<float>(static_cast<double>(p.flexTune) * (1.0 - smoothCurve)), 0.0f, 1.0f) : 0.0f;
     }
 
     ScaleQuantizer quantizer;
@@ -676,6 +707,7 @@ private:
 
     float targetSibilant = 0.0f;
     float smoothedSibilant = 0.0f;
+    float smoothedInGain = 1.0f;
     float smoothedMix = 1.0f;
     float smoothedOutGain = 1.0f;
     float smoothedSibGain = 1.0f;
