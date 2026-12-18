@@ -36,13 +36,24 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
     // Lock-free telemetry for UI thread
-    std::atomic<float> uiDetectedMidi { -1.0f };
-    std::atomic<float> uiTargetMidi   { -1.0f };
-    std::atomic<float> uiShiftCents   { 0.0f };
-    std::atomic<float> uiSibilant     { 0.0f };
-    std::atomic<float> uiInputRms     { 0.0f };
-    std::atomic<int>   uiLatencySamp  { 0 };
-    std::atomic<double> uiSampleRate  { 44100.0 };
+    std::atomic<float>  uiDetectedMidi { -1.0f };
+    std::atomic<float>  uiTargetMidi   { -1.0f };
+    std::atomic<float>  uiOutputMidi   { -1.0f };
+    std::atomic<float>  uiCentsError   { 0.0f };
+    std::atomic<float>  uiShiftCents   { 0.0f };
+    std::atomic<float>  uiSibilant     { 0.0f };
+    std::atomic<float>  uiHumanizeAct  { 0.0f };
+    std::atomic<float>  uiFlexAct      { 0.0f };
+    std::atomic<float>  uiInPeak       { 0.0f };
+    std::atomic<float>  uiOutPeak      { 0.0f };
+    std::atomic<bool>   uiInClip       { false };
+    std::atomic<bool>   uiOutClip      { false };
+    std::atomic<int>    uiLatencySamp  { 0 };
+    std::atomic<double> uiSampleRate   { 44100.0 };
+
+    // Persisted UI state (kept outside DAW automation lanes)
+    std::atomic<bool> uiDarkTheme    { true };
+    std::atomic<bool> uiAdvancedOpen { false };
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
@@ -50,10 +61,10 @@ private:
     kronoson::KronosonEngine engine;
     int lastReportedLatency = -1;
 
-    // Cached atomic parameter pointers (zero string lookups in audio thread)
     std::atomic<float>* pInputType   = nullptr;
     std::atomic<float>* pKey         = nullptr;
     std::atomic<float>* pScale       = nullptr;
+    std::atomic<float>* pInputGain   = nullptr;
     std::atomic<float>* pDetune      = nullptr;
     std::atomic<float>* pTracking    = nullptr;
     std::atomic<float>* pRetune      = nullptr;
