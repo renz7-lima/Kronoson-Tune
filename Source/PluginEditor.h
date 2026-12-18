@@ -1,321 +1,153 @@
+#pragma once
+
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <array>
+#include <memory>
 #include "PluginProcessor.h"
-#include "PluginEditor.h"
-#include <cmath>
+#include "KronosonLookAndFeel.h"
 
-namespace
+class KronosonTuneAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                         private juce::Timer
 {
-inline void updateAtomicMax(std::atomic<float>& target, float candidate) noexcept
-{
-    float current = target.load(std::memory_order_relaxed);
-    while (candidate > current
-           && !target.compare_exchange_weak(current, candidate, std::memory_order_relaxed))
+public:
+    explicit KronosonTuneAudioProcessorEditor(KronosonTuneAudioProcessor&);
+    ~KronosonTuneAudioProcessorEditor() override;
+
+    void paint(juce::Graphics&) override;
+    void resized() override;
+
+private:
+    static constexpr int kNormalW    = 960;
+    static constexpr int kNormalH    = 474;
+    static constexpr int kAdvancedW  = 960;
+    static constexpr int kAdvancedH  = 656;
+    static constexpr int kFocusW     = 1080;
+    static constexpr int kFocusH     = 610;
+    static constexpr int kGraphPoints = 220;
+
+    struct GraphPoint
     {
-    }
-}
+        float rawMidi = -1.0f;
+        float outMidi = -1.0f;
+        float waveMin = 0.0f;
+        float waveMax = 0.0f;
+        bool  isSib   = false;
+    };
 
-inline void updateAtomicMin(std::atomic<float>& target, float candidate) noexcept
-{
-    float current = target.load(std::memory_order_relaxed);
-    while (candidate < current
-           && !target.compare_exchange_weak(current, candidate, std::memory_order_relaxed))
+    class CanvasComponent : public juce::Component
     {
-    }
-}
-} // namespace
+    public:
+        explicit CanvasComponent(KronosonTuneAudioProcessorEditor& owner) : ed(owner) {}
+        void paint(juce::Graphics& g) override { ed.paintCanvas(g); }
 
-KronosonTuneAudioProcessor::KronosonTuneAudioProcessor()
-    : AudioProcessor(BusesProperties()
-                         .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMETERS", createParameterLayout())
-{
-    pInputType   = apvts.getRawParameterValue("input_type");
-    pKey         = apvts.getRawParameterValue("key");
-    pScale       = apvts.getRawParameterValue("scale");
-    pInputGain   = apvts.getRawParameterValue("input_gain");
-    pDetune      = apvts.getRawParameterValue("detune");
-    pTracking    = apvts.getRawParameterValue("tracking");
-    pRetune      = apvts.getRawParameterValue("retune_ms");
-    pHardTune    = apvts.getRawParameterValue("hard_tune");
-    pFlex        = apvts.getRawParameterValue("flex_tune");
-    pHumanize    = apvts.getRawParameterValue("humanize");
-    pVibrato     = apvts.getRawParameterValue("vibrato");
-    pSibBal      = apvts.getRawParameterValue("sibilant_balance");
-    pFormantUp   = apvts.getRawParameterValue("formant_up");
-    pFormantDown = apvts.getRawParameterValue("formant_down");
-    pMix         = apvts.getRawParameterValue("mix");
-    pOutput      = apvts.getRawParameterValue("output_gain");
-    pStudioMode  = apvts.getRawParameterValue("studio_mode");
-    pBypass      = apvts.getRawParameterValue("bypass");
-}
+    private:
+        KronosonTuneAudioProcessorEditor& ed;
+    };
 
-juce::AudioProcessorValueTreeState::ParameterLayout KronosonTuneAudioProcessor::createParameterLayout()
-{
-    std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
+    void timerCallback() override;
+    void applyTheme();
+    void toggleHardTune();
+    void updateModeLayout(bool resizeWindow);
+    void layoutNormalOrAdvanced();
+    void layoutFocus();
 
-    params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID{ "input_type", 1 },
-        "Voice Type",
-        juce::StringArray{ "Soprano", "Alto / Tenor", "Low Male", "Instrument" },
-        1));
+    void paintCanvas(juce::Graphics& g);
+    void paintNormalOrAdvanced(juce::Graphics& g);
+    void paintFocus(juce::Graphics& g);
+    void paintPitchGraph(juce::Graphics& g, juce::Rectangle<float> plotArea, bool isFocus);
+    void paintCentsMeter(juce::Graphics& g, juce::Rectangle<float> barArea);
+    void paintLedDot(juce::Graphics& g, juce::Point<float> pos, const juce::String& label,
+                     float activity, juce::Colour onCol, bool rightAlign = false);
 
-    params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID{ "key", 1 },
-        "Key",
-        juce::StringArray{ "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" },
-        0));
+    int logicalWidth() const noexcept;
+    int logicalHeight() const noexcept;
+    bool keyUsesFlats(int key, int scaleIdx) const noexcept;
+    bool isNoteInScale(int midiNote, int key, int scaleIdx) const noexcept;
+    juce::String formatNoteName(int midiNote, int key, int scaleIdx) const;
 
-    params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID{ "scale", 1 },
-        "Scale",
-        juce::StringArray{ "Chromatic", "Major", "Minor", "Harmonic Minor", "Dorian", "Min Pentatonic", "Maj Pentatonic" },
-        0));
+    KronosonTuneAudioProcessor& processor;
+    KronosonLookAndFeel lnf;
+    juce::TooltipWindow tooltipWindow { this, 450 };
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "input_gain", 1 },
-        "Input Gain",
-        juce::NormalisableRange<float>(-24.0f, 12.0f, 0.1f),
-        0.0f,
-        juce::AudioParameterFloatAttributes().withLabel("dB")));
+    CanvasComponent canvas { *this };
+    juce::ComponentBoundsConstrainer constrainer;
+    juce::ResizableCornerComponent resizer { this, &constrainer };
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "detune", 1 },
-        "Detune",
-        juce::NormalisableRange<float>(-100.0f, 100.0f, 0.1f),
-        0.0f,
-        juce::AudioParameterFloatAttributes().withLabel("ct")));
+    // Controles superiores y de navegacion
+    juce::ComboBox     inputTypeBox, keyBox, scaleBox;
+    juce::TextButton   themeBtn, maximizeBtn, advancedBtn;
+    juce::ToggleButton studioModeBtn, bypassBtn;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "tracking", 1 },
-        "Tracking",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        50.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    // Controles principales (reutilizados en Normal, Advanced y Focus)
+    PushRotarySlider retuneKnob { lnf, true };
+    LevelMeterFader  inMeter    { lnf, "In",  true  };
+    LevelMeterFader  outMeter   { lnf, "Out", false };
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "retune_ms", 1 },
-        "Retune Speed",
-        juce::NormalisableRange<float>(0.0f, 200.0f, 0.1f, 0.5f),
-        18.0f,
-        juce::AudioParameterFloatAttributes().withLabel("ms")));
+    // Filas horizontales del panel Advanced (detuneRow se reutiliza en la barra inferior Focus)
+    ModernSliderRow flexRow        { lnf, "Flex-tune",        "%",   0, 25.0  };
+    ModernSliderRow humanizeRow    { lnf, "Humanize",         "%",   0, 35.0  };
+    ModernSliderRow vibratoRow     { lnf, "Vibrato",          "%",   0, 75.0  };
+    ModernSliderRow trackingRow    { lnf, "Tracking",         "%",   0, 50.0  };
+    ModernSliderRow formantUpRow   { lnf, "Formant up",       "%",   0, 100.0 };
+    ModernSliderRow formantDownRow { lnf, "Formant down",     "%",   0, 50.0  };
+    ModernSliderRow sibBalRow      { lnf, "Sibilant balance", " dB", 1, 0.0   };
+    ModernSliderRow detuneRow      { lnf, "Detune",           " ct", 1, 0.0   };
+    ModernSliderRow mixRow         { lnf, "Mix",              "%",   0, 100.0 };
 
-    params.push_back(std::make_unique<juce::AudioParameterBool>(
-        juce::ParameterID{ "hard_tune", 1 },
-        "Snap 0 ms",
-        false));
+    // Perillas compactas de la capsula flotante estilo FabFilter (Modo Focus)
+    CompactKnob focusFlexKnob        { lnf, "FLEX",      "%",   0, 25.0,  false };
+    CompactKnob focusHumanizeKnob    { lnf, "HUMAN",     "%",   0, 35.0,  false };
+    CompactKnob focusVibratoKnob     { lnf, "VIBRATO",   "%",   0, 75.0,  false };
+    CompactKnob focusTrackingKnob    { lnf, "TRACK",     "%",   0, 50.0,  false };
+    CompactKnob focusSibBalKnob      { lnf, "SIB BAL",   " dB", 1, 0.0,   true  };
+    CompactKnob focusFormantUpKnob   { lnf, "FORM +",    "%",   0, 100.0, false };
+    CompactKnob focusFormantDownKnob { lnf, "FORM -",    "%",   0, 50.0,  false };
+    CompactKnob focusMixKnob         { lnf, "MIX",       "%",   0, 100.0, false };
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "flex_tune", 1 },
-        "Flex-tune",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        25.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    // Attachments principales (APVTS)
+    using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ComboAtt  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    using ButtonAtt = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "humanize", 1 },
-        "Humanize",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        35.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    std::unique_ptr<ComboAtt>  inputTypeAtt, keyAtt, scaleAtt;
+    std::unique_ptr<ButtonAtt> studioModeAtt, bypassAtt;
+    std::unique_ptr<SliderAtt> inputGainAtt, outputGainAtt, retuneAtt;
+    std::unique_ptr<SliderAtt> flexAtt, humanizeAtt, vibratoAtt, trackingAtt;
+    std::unique_ptr<SliderAtt> formantUpAtt, formantDownAtt, sibBalAtt, detuneAtt, mixAtt;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "vibrato", 1 },
-        "Vibrato",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        75.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    // Attachments de las perillas flotantes del Modo Focus
+    std::unique_ptr<SliderAtt> focusFlexAtt, focusHumanizeAtt, focusVibratoAtt, focusTrackingAtt;
+    std::unique_ptr<SliderAtt> focusSibBalAtt, focusFormantUpAtt, focusFormantDownAtt, focusMixAtt;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "sibilant_balance", 1 },
-        "Sibilant Balance",
-        juce::NormalisableRange<float>(-12.0f, 6.0f, 0.1f),
-        0.0f,
-        juce::AudioParameterFloatAttributes().withLabel("dB")));
+    // Estado de la interfaz
+    bool  darkTheme        = true;
+    bool  advancedOpen     = false;
+    bool  focusMode        = false;
+    bool  hardTuneActive   = false;
+    bool  applyingModeSize = false;
+    float currentScale     = 1.0f;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "formant_up", 1 },
-        "Formant Up",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        100.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    // Telemetria en cache (30 Hz)
+    float dispDetectedMidi   = -1.0f;
+    float dispTargetMidi     = -1.0f;
+    float dispCentsErr       = 0.0f;
+    float dispShiftCents     = 0.0f;
+    float dispSib            = 0.0f;
+    float dispHumAct         = 0.0f;
+    float dispFlexAct        = 0.0f;
+    float smoothedCenterMidi = 60.0f;
+    int   dispLatencyMs      = 0;
+    int   currentKey         = 0;
+    int   currentScaleIdx    = 0;
+    bool  currentStudio      = true;
+    bool  currentBypass      = false;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "formant_down", 1 },
-        "Formant Down",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        50.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    std::array<GraphPoint, kGraphPoints> graphHistory {};
+    int graphWriteIdx = 0;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "mix", 1 },
-        "Mix",
-        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
-        100.0f,
-        juce::AudioParameterFloatAttributes().withLabel("%")));
+    // Geometria cacheada para coincidencia exacta entre dibujo e interaccion
+    juce::Rectangle<float> retuneCardRect, graphCardRect, levelCardRect, advancedCardRect;
+    juce::Rectangle<float> plotRect, centsBarRect, capsuleRect, focusBottomBarRect;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{ "output_gain", 1 },
-        "Output Gain",
-        juce::NormalisableRange<float>(-24.0f, 12.0f, 0.1f),
-        0.0f,
-        juce::AudioParameterFloatAttributes().withLabel("dB")));
-
-    params.push_back(std::make_unique<juce::AudioParameterBool>(
-        juce::ParameterID{ "studio_mode", 1 },
-        "Studio Mode",
-        true));
-
-    params.push_back(std::make_unique<juce::AudioParameterBool>(
-        juce::ParameterID{ "bypass", 1 },
-        "Bypass",
-        false));
-
-    return { params.begin(), params.end() };
-}
-
-void KronosonTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
-{
-    juce::ignoreUnused(samplesPerBlock);
-
-    engine.prepare(sampleRate);
-    uiSampleRate.store(sampleRate, std::memory_order_relaxed);
-
-    const bool studioMode = (pStudioMode != nullptr)
-        ? (pStudioMode->load(std::memory_order_relaxed) > 0.5f)
-        : true;
-
-    const int latency = engine.getLatencySamples(studioMode);
-    lastReportedLatency = latency;
-    setLatencySamples(latency);
-    uiLatencySamp.store(latency, std::memory_order_relaxed);
-}
-
-void KronosonTuneAudioProcessor::releaseResources()
-{
-    engine.reset();
-}
-
-bool KronosonTuneAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
-{
-    const auto outSet = layouts.getMainOutputChannelSet();
-    if (outSet != juce::AudioChannelSet::mono() && outSet != juce::AudioChannelSet::stereo())
-        return false;
-
-    return layouts.getMainInputChannelSet() == outSet;
-}
-
-void KronosonTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
-{
-    juce::ignoreUnused(midiMessages);
-    juce::ScopedNoDenormals noDenormals;
-
-    const int totalNumInputChannels  = getTotalNumInputChannels();
-    const int totalNumOutputChannels = getTotalNumOutputChannels();
-
-    for (int ch = totalNumInputChannels; ch < totalNumOutputChannels; ++ch)
-        buffer.clear(ch, 0, buffer.getNumSamples());
-
-    const int numSamples = buffer.getNumSamples();
-    if (numSamples <= 0 || totalNumInputChannels <= 0)
-        return;
-
-    kronoson::Params params;
-    params.inputType         = static_cast<int>(std::lround(pInputType->load(std::memory_order_relaxed)));
-    params.key               = static_cast<int>(std::lround(pKey->load(std::memory_order_relaxed)));
-    params.scale             = static_cast<int>(std::lround(pScale->load(std::memory_order_relaxed)));
-    params.inputGainDb       = pInputGain->load(std::memory_order_relaxed);
-    params.detuneCents       = pDetune->load(std::memory_order_relaxed);
-    params.tracking          = pTracking->load(std::memory_order_relaxed) * 0.01f;
-    params.retuneMs          = pRetune->load(std::memory_order_relaxed);
-    params.hardTune          = pHardTune->load(std::memory_order_relaxed) > 0.5f;
-    params.flexTune          = pFlex->load(std::memory_order_relaxed) * 0.01f;
-    params.humanize          = pHumanize->load(std::memory_order_relaxed) * 0.01f;
-    params.vibratoPreserve   = pVibrato->load(std::memory_order_relaxed) * 0.01f;
-    params.sibilantBalanceDb = pSibBal->load(std::memory_order_relaxed);
-    params.formantUp         = pFormantUp->load(std::memory_order_relaxed) * 0.01f;
-    params.formantDown       = pFormantDown->load(std::memory_order_relaxed) * 0.01f;
-    params.mix               = pMix->load(std::memory_order_relaxed) * 0.01f;
-    params.outputGainDb      = pOutput->load(std::memory_order_relaxed);
-    params.studioMode        = pStudioMode->load(std::memory_order_relaxed) > 0.5f;
-    params.bypass            = pBypass->load(std::memory_order_relaxed) > 0.5f;
-
-    float* left  = buffer.getWritePointer(0);
-    float* right = (totalNumInputChannels > 1 && totalNumOutputChannels > 1)
-        ? buffer.getWritePointer(1)
-        : nullptr;
-
-    const auto tel = engine.process(left, right, numSamples, params);
-
-    const int currentLatency = engine.getLatencySamples(params.studioMode);
-    if (currentLatency != lastReportedLatency)
-    {
-        lastReportedLatency = currentLatency;
-        setLatencySamples(currentLatency);
-    }
-
-    uiDetectedMidi.store(tel.detectedMidi, std::memory_order_relaxed);
-    uiTargetMidi.store(tel.targetMidi, std::memory_order_relaxed);
-    uiOutputMidi.store(tel.outputMidi, std::memory_order_relaxed);
-    uiCentsError.store(tel.centsError, std::memory_order_relaxed);
-    uiShiftCents.store(tel.shiftCents, std::memory_order_relaxed);
-    uiSibilant.store(tel.sibilant, std::memory_order_relaxed);
-    uiHumanizeAct.store(tel.humanizeActivity, std::memory_order_relaxed);
-    uiFlexAct.store(tel.flexActivity, std::memory_order_relaxed);
-    uiLatencySamp.store(currentLatency, std::memory_order_relaxed);
-
-    // Acumula maximos/minimos reales entre ticks de la interfaz (30 Hz)
-    updateAtomicMax(uiInPeak,  tel.inputPeak);
-    updateAtomicMax(uiOutPeak, tel.outputPeak);
-    updateAtomicMin(uiWaveMin, tel.waveMin);
-    updateAtomicMax(uiWaveMax, tel.waveMax);
-
-    if (tel.inputPeak > 1.0f)
-        uiInClip.store(true, std::memory_order_relaxed);
-    if (tel.outputPeak > 1.0f)
-        uiOutClip.store(true, std::memory_order_relaxed);
-}
-
-void KronosonTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
-{
-    auto state = apvts.copyState();
-    state.setProperty("uiDarkTheme",    uiDarkTheme.load(std::memory_order_relaxed), nullptr);
-    state.setProperty("uiAdvancedOpen", uiAdvancedOpen.load(std::memory_order_relaxed), nullptr);
-    state.setProperty("uiFocusMode",    uiFocusMode.load(std::memory_order_relaxed), nullptr);
-    state.setProperty("uiScale",        static_cast<double>(uiScale.load(std::memory_order_relaxed)), nullptr);
-
-    if (auto xml = state.createXml())
-        copyXmlToBinary(*xml, destData);
-}
-
-void KronosonTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
-{
-    std::unique_ptr<juce::XmlElement> xml(getXmlFromBinary(data, sizeInBytes));
-    if (xml == nullptr || !xml->hasTagName(apvts.state.getType()))
-        return;
-
-    auto tree = juce::ValueTree::fromXml(*xml);
-
-    if (tree.hasProperty("uiDarkTheme"))
-        uiDarkTheme.store(static_cast<bool>(tree.getProperty("uiDarkTheme")), std::memory_order_relaxed);
-    if (tree.hasProperty("uiAdvancedOpen"))
-        uiAdvancedOpen.store(static_cast<bool>(tree.getProperty("uiAdvancedOpen")), std::memory_order_relaxed);
-    if (tree.hasProperty("uiFocusMode"))
-        uiFocusMode.store(static_cast<bool>(tree.getProperty("uiFocusMode")), std::memory_order_relaxed);
-    if (tree.hasProperty("uiScale"))
-    {
-        const float savedScale = static_cast<float>(static_cast<double>(tree.getProperty("uiScale")));
-        uiScale.store(juce::jlimit(0.65f, 1.65f, savedScale), std::memory_order_relaxed);
-    }
-
-    apvts.replaceState(tree);
-}
-
-juce::AudioProcessorEditor* KronosonTuneAudioProcessor::createEditor()
-{
-    return new KronosonTuneAudioProcessorEditor(*this);
-}
-
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new KronosonTuneAudioProcessor();
-}
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(KronosonTuneAudioProcessorEditor)
+};
