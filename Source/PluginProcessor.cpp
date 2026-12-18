@@ -10,6 +10,7 @@ KronosonTuneAudioProcessor::KronosonTuneAudioProcessor()
     pInputType   = apvts.getRawParameterValue("input_type");
     pKey         = apvts.getRawParameterValue("key");
     pScale       = apvts.getRawParameterValue("scale");
+    pInputGain   = apvts.getRawParameterValue("input_gain");
     pDetune      = apvts.getRawParameterValue("detune");
     pTracking    = apvts.getRawParameterValue("tracking");
     pRetune      = apvts.getRawParameterValue("retune");
@@ -30,7 +31,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout KronosonTuneAudioProcessor::
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID{ "input_type", 1 }, "Input Type",
+        juce::ParameterID{ "input_type", 1 }, "Voice",
         juce::StringArray{ "Soprano", "Alto / Tenor", "Low Male", "Instrument" }, 1));
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
@@ -40,6 +41,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout KronosonTuneAudioProcessor::
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID{ "scale", 1 }, "Scale",
         juce::StringArray{ "Chromatic", "Major", "Minor", "Harmonic Minor", "Dorian", "Min Pentatonic", "Maj Pentatonic" }, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "input_gain", 1 }, "Input Gain",
+        juce::NormalisableRange<float>(-24.0f, 12.0f, 0.1f), 0.0f));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID{ "detune", 1 }, "Detune (ct)",
@@ -136,6 +141,7 @@ void KronosonTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     p.inputType         = static_cast<int>(std::lround(pInputType->load(std::memory_order_relaxed)));
     p.key               = static_cast<int>(std::lround(pKey->load(std::memory_order_relaxed)));
     p.scale             = static_cast<int>(std::lround(pScale->load(std::memory_order_relaxed)));
+    p.inputGainDb       = pInputGain->load(std::memory_order_relaxed);
     p.detuneCents       = pDetune->load(std::memory_order_relaxed);
     p.tracking          = pTracking->load(std::memory_order_relaxed) * 0.01f;
     p.retuneMs          = pRetune->load(std::memory_order_relaxed);
@@ -163,15 +169,33 @@ void KronosonTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     uiDetectedMidi.store(t.detectedMidi, std::memory_order_relaxed);
     uiTargetMidi.store(t.targetMidi, std::memory_order_relaxed);
+    uiOutputMidi.store(t.outputMidi, std::memory_order_relaxed);
+    uiCentsError.store(t.centsError, std::memory_order_relaxed);
     uiShiftCents.store(t.shiftCents, std::memory_order_relaxed);
     uiSibilant.store(t.sibilant, std::memory_order_relaxed);
-    uiInputRms.store(t.inputRms, std::memory_order_relaxed);
+    uiHumanizeAct.store(t.humanizeActivity, std::memory_order_relaxed);
+    uiFlexAct.store(t.flexActivity, std::memory_order_relaxed);
     uiLatencySamp.store(t.latencySamples, std::memory_order_relaxed);
+
+    const float prevIn = uiInPeak.load(std::memory_order_relaxed);
+    if (t.inputPeak > prevIn)
+        uiInPeak.store(t.inputPeak, std::memory_order_relaxed);
+
+    const float prevOut = uiOutPeak.load(std::memory_order_relaxed);
+    if (t.outputPeak > prevOut)
+        uiOutPeak.store(t.outputPeak, std::memory_order_relaxed);
+
+    if (t.inputPeak > 1.0f)
+        uiInClip.store(true, std::memory_order_relaxed);
+    if (t.outputPeak > 1.0f)
+        uiOutClip.store(true, std::memory_order_relaxed);
 }
 
 void KronosonTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+    state.setProperty("dark_theme", uiDarkTheme.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("advanced_open", uiAdvancedOpen.load(std::memory_order_relaxed), nullptr);
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     copyXmlToBinary(*xml, destData);
 }
@@ -180,7 +204,14 @@ void KronosonTuneAudioProcessor::setStateInformation(const void* data, int sizeI
 {
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType()))
-        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+    {
+        auto vt = juce::ValueTree::fromXml(*xmlState);
+        if (vt.hasProperty("dark_theme"))
+            uiDarkTheme.store(static_cast<bool>(vt.getProperty("dark_theme")), std::memory_order_relaxed);
+        if (vt.hasProperty("advanced_open"))
+            uiAdvancedOpen.store(static_cast<bool>(vt.getProperty("advanced_open")), std::memory_order_relaxed);
+        apvts.replaceState(vt);
+    }
 }
 
 juce::AudioProcessorEditor* KronosonTuneAudioProcessor::createEditor()
