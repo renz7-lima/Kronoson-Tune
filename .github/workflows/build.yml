@@ -2,11 +2,12 @@ name: Build Kronoson-Tune (Windows)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ "main" ]
   workflow_dispatch:
 
-permissions:
-  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-windows:
@@ -17,19 +18,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure CMake
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -A x64
 
-      - name: Build VST3 and Standalone
-        run: cmake --build build --config Release --parallel
+      - name: Build VST3 (Release)
+        run: cmake --build build --config Release --target KronosonTune_VST3 --parallel
 
-      - name: Upload Kronoson-Tune VST3
+      - name: Upload VST3 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Kronoson-Tune-Windows-VST3
-          path: build/KronosonTune_artefacts/Release/VST3
-
-      - name: Upload Kronoson-Tune Standalone
-        uses: actions/upload-artifact@v4
-        with:
-          name: Kronoson-Tune-Windows-Standalone
-          path: build/KronosonTune_artefacts/Release/Standalone
+          path: build/KronosonTune_artefacts/Release/VST3/
+          if-no-files-found: error
