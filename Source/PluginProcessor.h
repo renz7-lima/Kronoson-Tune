@@ -35,7 +35,7 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
 
-    // Lock-free telemetry for UI thread
+    // Telemetria lock-free para el hilo de interfaz (30 Hz)
     std::atomic<float>  uiDetectedMidi { -1.0f };
     std::atomic<float>  uiTargetMidi   { -1.0f };
     std::atomic<float>  uiOutputMidi   { -1.0f };
@@ -46,14 +46,18 @@ public:
     std::atomic<float>  uiFlexAct      { 0.0f };
     std::atomic<float>  uiInPeak       { 0.0f };
     std::atomic<float>  uiOutPeak      { 0.0f };
+    std::atomic<float>  uiWaveMin      { 0.0f };
+    std::atomic<float>  uiWaveMax      { 0.0f };
     std::atomic<bool>   uiInClip       { false };
     std::atomic<bool>   uiOutClip      { false };
     std::atomic<int>    uiLatencySamp  { 0 };
     std::atomic<double> uiSampleRate   { 44100.0 };
 
-    // Persisted UI state (kept outside DAW automation lanes)
-    std::atomic<bool> uiDarkTheme    { true };
-    std::atomic<bool> uiAdvancedOpen { false };
+    // Estado persistente de la UI (fuera de automatizaciones del DAW)
+    std::atomic<bool>   uiDarkTheme    { true };
+    std::atomic<bool>   uiAdvancedOpen { false };
+    std::atomic<bool>   uiFocusMode    { false };
+    std::atomic<float>  uiScale        { 1.0f };
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
@@ -61,6 +65,7 @@ private:
     kronoson::KronosonEngine engine;
     int lastReportedLatency = -1;
 
+    // Punteros cacheados a parametros (cero busquedas por string en audio)
     std::atomic<float>* pInputType   = nullptr;
     std::atomic<float>* pKey         = nullptr;
     std::atomic<float>* pScale       = nullptr;
@@ -68,6 +73,7 @@ private:
     std::atomic<float>* pDetune      = nullptr;
     std::atomic<float>* pTracking    = nullptr;
     std::atomic<float>* pRetune      = nullptr;
+    std::atomic<float>* pHardTune    = nullptr;
     std::atomic<float>* pFlex        = nullptr;
     std::atomic<float>* pHumanize    = nullptr;
     std::atomic<float>* pVibrato     = nullptr;
