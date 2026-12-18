@@ -1,0 +1,72 @@
+#pragma once
+
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <atomic>
+#include "KronosonDSP.h"
+
+class KronosonTuneAudioProcessor : public juce::AudioProcessor
+{
+public:
+    KronosonTuneAudioProcessor();
+    ~KronosonTuneAudioProcessor() override = default;
+
+    void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "Kronoson-Tune"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return {}; }
+    void changeProgramName(int, const juce::String&) override {}
+
+    void getStateInformation(juce::MemoryBlock& destData) override;
+    void setStateInformation(const void* data, int sizeInBytes) override;
+
+    juce::AudioProcessorValueTreeState apvts;
+
+    // Lock-free telemetry for UI thread
+    std::atomic<float> uiDetectedMidi { -1.0f };
+    std::atomic<float> uiTargetMidi   { -1.0f };
+    std::atomic<float> uiShiftCents   { 0.0f };
+    std::atomic<float> uiSibilant     { 0.0f };
+    std::atomic<float> uiInputRms     { 0.0f };
+    std::atomic<int>   uiLatencySamp  { 0 };
+    std::atomic<double> uiSampleRate  { 44100.0 };
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+    kronoson::KronosonEngine engine;
+    int lastReportedLatency = -1;
+
+    // Cached atomic parameter pointers (zero string lookups in audio thread)
+    std::atomic<float>* pInputType   = nullptr;
+    std::atomic<float>* pKey         = nullptr;
+    std::atomic<float>* pScale       = nullptr;
+    std::atomic<float>* pDetune      = nullptr;
+    std::atomic<float>* pTracking    = nullptr;
+    std::atomic<float>* pRetune      = nullptr;
+    std::atomic<float>* pFlex        = nullptr;
+    std::atomic<float>* pHumanize    = nullptr;
+    std::atomic<float>* pVibrato     = nullptr;
+    std::atomic<float>* pSibBal      = nullptr;
+    std::atomic<float>* pFormantUp   = nullptr;
+    std::atomic<float>* pFormantDown = nullptr;
+    std::atomic<float>* pMix         = nullptr;
+    std::atomic<float>* pOutput      = nullptr;
+    std::atomic<float>* pStudioMode  = nullptr;
+    std::atomic<float>* pBypass      = nullptr;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(KronosonTuneAudioProcessor)
+};
